@@ -1,0 +1,16 @@
+services:
+  api:
+    build: .
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      # Postgres is expected to be provided externally via DATABASE_URL.
+      DATABASE_URL: ${DATABASE_URL}
+      JWT_SECRET: ${JWT_SECRET}
+      JWT_EXPIRES_IN: 15m
+      REFRESH_TOKEN_EXPIRES_DAYS: 30
+      # Optional: used for verifying incoming webhook signatures.
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET}
+      MICROSOFT_OAUTH_TENANT: common
+    ports:
+      - "3000:3000"

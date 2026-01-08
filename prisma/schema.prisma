@@ -1,0 +1,197 @@
+datasource db {
+  provider = "postgresql"
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+// Role-based access control. Roles are enforced at the route layer and stored on the user.
+enum Role {
+  ADMIN
+  MEMBER
+  VIEWER
+}
+
+// Basic vendor risk scoring for triage. In a full product this might be derived from signals.
+enum VendorRisk {
+  LOW
+  MEDIUM
+  HIGH
+}
+
+// Soft-delete via ARCHIVED + deletedAt lets us keep history/audit trails.
+enum VendorStatus {
+  ACTIVE
+  ARCHIVED
+}
+
+// Common compliance evidence artifacts.
+enum EvidenceType {
+  SOC2
+  ISO27001
+  NDA
+  OTHER
+}
+
+// Evidence workflow states.
+enum EvidenceStatus {
+  REQUESTED
+  COLLECTED
+  EXPIRED
+}
+
+// OAuth providers supported for SSO-style login.
+enum OauthProvider {
+  GOOGLE
+  MICROSOFT
+}
+
+// Event types supported by the webhook ingestion pipeline.
+enum IntegrationWebhookEventType {
+  EVIDENCE
+}
+
+// Processing lifecycle for integration events.
+enum IntegrationWebhookEventStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+}
+
+// Organization is the tenant boundary. Most data in the system is scoped to an organization.
+model Organization {
+  id        String   @id @default(uuid())
+  name      String
+  createdAt DateTime @default(now())
+
+  users     User[]
+  vendors   Vendor[]
+  auditLogs AuditLog[]
+}
+
+// Users belong to exactly one organization. OAuth accounts and refresh tokens are linked here.
+model User {
+  id             String         @id @default(uuid())
+  email          String         @unique
+  passwordHash   String
+  role           Role
+  createdAt      DateTime       @default(now())
+
+  organizationId String
+  organization   Organization   @relation(fields: [organizationId], references: [id])
+
+  auditLogs      AuditLog[]     @relation("ActorLogs")
+  refreshTokens  RefreshToken[]
+  oauthAccounts  OauthAccount[]
+}
+
+// Refresh tokens are stored as hashes (tokenHash) so we never persist the raw secret.
+// Rotation is modeled with replacedByTokenHash + revokedAt.
+model RefreshToken {
+  id                  String   @id @default(uuid())
+  tokenHash            String   @unique
+  createdAt            DateTime @default(now())
+  expiresAt            DateTime
+  revokedAt            DateTime?
+  replacedByTokenHash  String?
+
+  userId               String
+  user                 User     @relation(fields: [userId], references: [id])
+
+  // Indexes help cleanup jobs (by expiresAt) and typical lookups (by userId).
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+// Links a user to an external identity provider account (Google/Microsoft).
+model OauthAccount {
+  id                String        @id @default(uuid())
+  provider          OauthProvider
+  providerAccountId String
+  email             String
+  createdAt         DateTime      @default(now())
+
+  userId            String
+  user              User          @relation(fields: [userId], references: [id])
+
+  // Ensures the same provider account can’t be linked twice.
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+  @@index([email])
+}
+
+// DB-backed queue for webhooks:
+// - dedupeHash makes ingestion idempotent
+// - status/nextAttemptAt let a worker poll efficiently
+model IntegrationWebhookEvent {
+  id            String                       @id @default(uuid())
+  type          IntegrationWebhookEventType
+  dedupeHash    String                       @unique
+  payload       Json
+  receivedAt    DateTime                     @default(now())
+  processedAt   DateTime?
+  status        IntegrationWebhookEventStatus @default(PENDING)
+  attempts      Int                          @default(0)
+  nextAttemptAt DateTime                     @default(now())
+  lastError     String?
+
+  organizationId String?
+  actorId        String?
+  evidenceId     String?
+
+  @@index([status, nextAttemptAt])
+  @@index([type, receivedAt])
+}
+
+// Vendors are scoped to an organization and can be archived (soft deleted).
+model Vendor {
+  id             String        @id @default(uuid())
+  name           String
+  risk           VendorRisk
+  status         VendorStatus  @default(ACTIVE)
+  createdAt      DateTime      @default(now())
+  deletedAt      DateTime?
+
+  organizationId String
+  organization   Organization  @relation(fields: [organizationId], references: [id])
+
+  evidence       Evidence[]
+
+  @@index([organizationId])
+  // Vendor names are unique inside a tenant.
+  @@unique([organizationId, name])
+}
+
+// Evidence is attached to exactly one vendor.
+model Evidence {
+  id         String         @id @default(uuid())
+  type       EvidenceType
+  status     EvidenceStatus
+  expiresAt  DateTime?
+  createdAt  DateTime       @default(now())
+
+  vendorId   String
+  vendor     Vendor         @relation(fields: [vendorId], references: [id])
+
+  @@index([vendorId])
+}
+
+// Audit log entries are append-only records describing changes and who made them.
+model AuditLog {
+  id             String       @id @default(uuid())
+  action         String
+  entityType     String
+  entityId       String
+  metadata       Json?
+  createdAt      DateTime     @default(now())
+
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  // actorId is nullable so system actions can be recorded even without a user context.
+  actorId        String?
+  actor          User?        @relation("ActorLogs", fields: [actorId], references: [id])
+
+  @@index([organizationId, createdAt])
+}
